@@ -1595,7 +1595,9 @@ wide_write_table(struct bus *bus, const uint8_t *at, const uint8_t *end, const c
 					delay_for_interval(MIN(r->delay_us, 100000u), NSEC_PER_USEC);
 				}
 			}
-			say("munch-cam: OV64B40 table %s: %u writes\n", name, count);
+			if (strncmp(name, "hold", 4) != 0) {
+				say("psyche-cam: table %s: %u writes\n", name, count);
+			}
 			return true;
 		}
 		at += 12 + count * sizeof(struct sensor_setting);
@@ -1931,21 +1933,117 @@ static struct sensor_power live_power;
 static const struct probe_sensor *live_sensor;
 static bool live_powered, live_clocks;
 
-/* Actuator/OIS AF deferred to Cam-Step 8 (wide VAF is PM8008 L7P 3.1V, managed by sensor_power_up). */
-void
-hakios_munch_camera_stream_focus(__unused uint32_t position)
+/*
+ * Xiaomi 12X wide actuator (AKM AK7314, verified from psyche_semco_imx766_wide.bin sid=5):
+ *   CCI0 master 0 (shared with IMX766), 7-bit address 0x0c (8-bit 0x18), VAF = PM8008 L7P 3.1V (already on).
+ *   10-bit closed-loop DAC [108..960], init = 199 (0xc7, powerOptimalPosition), reg 0x02 = 0x00 active / 0x40 standby,
+ *   reg 0x00..0x01 = 2-byte big-endian (pos << 6).
+ */
+#define AK7314_ADDRESS  0x0c
+#define AK7314_MIN      108u
+#define AK7314_MAX      960u
+#define AK7314_INIT     199u
+static uint32_t live_focus = HAKIOS_CAMERA_NO_FOCUS;
+
+static bool
+ak7314_write_reg(uint8_t reg, uint8_t value)
 {
+	struct bus *bus = &live_power.bus;
+
+	if (!bus_take(bus)) {
+		return false;
+	}
+	i2c_start(bus);
+	bool ok = i2c_write(bus, AK7314_ADDRESS << 1) && i2c_write(bus, reg) && i2c_write(bus, value);
+	i2c_stop(bus);
+	bus_give_back(bus);
+	return ok;
+}
+
+static bool
+ak7314_write_pos(uint32_t pos)
+{
+	struct bus *bus = &live_power.bus;
+	uint16_t raw = (uint16_t)(pos << 6);
+
+	if (!bus_take(bus)) {
+		return false;
+	}
+	i2c_start(bus);
+	bool ok = i2c_write(bus, AK7314_ADDRESS << 1) && i2c_write(bus, 0x00) &&
+	    i2c_write(bus, raw >> 8) && i2c_write(bus, raw & 0xff);
+	i2c_stop(bus);
+	bus_give_back(bus);
+	return ok;
+}
+
+static void
+ak7314_up(void)
+{
+	if (!ak7314_write_reg(0x02, 0x00)) {
+		say("psyche-cam: AK7314 active mode write failed\n");
+		return;
+	}
+	wait_ms(2);
+	if (!ak7314_write_pos(AK7314_INIT)) {
+		say("psyche-cam: AK7314 init position write failed\n");
+		(void)ak7314_write_reg(0x02, 0x40);
+		return;
+	}
+	live_focus = AK7314_INIT;
+	say("psyche-cam: AK7314 focus ready at %u (range %u..%u)\n", live_focus, AK7314_MIN, AK7314_MAX);
+}
+
+static void
+ak7314_down(void)
+{
+	if (live_focus != HAKIOS_CAMERA_NO_FOCUS) {
+		while (live_focus != AK7314_INIT) {
+			uint32_t next = live_focus > AK7314_INIT
+			    ? (live_focus - AK7314_INIT > 48u ? live_focus - 48u : AK7314_INIT)
+			    : (AK7314_INIT - live_focus > 48u ? live_focus + 48u : AK7314_INIT);
+			if (!ak7314_write_pos(next)) {
+				break;
+			}
+			live_focus = next;
+			wait_ms(2);
+		}
+		(void)ak7314_write_reg(0x02, 0x40);
+		live_focus = HAKIOS_CAMERA_NO_FOCUS;
+	}
+}
+
+void
+hakios_munch_camera_stream_focus(uint32_t position)
+{
+	if (live_focus == HAKIOS_CAMERA_NO_FOCUS) {
+		return;
+	}
+	position = MAX(AK7314_MIN, MIN(AK7314_MAX, position));
+	if (position > live_focus + 64u) {
+		position = live_focus + 64u;
+	} else if (live_focus > position + 64u) {
+		position = live_focus - 64u;
+	}
+	if (position != live_focus && ak7314_write_pos(position)) {
+		live_focus = position;
+	}
 }
 
 uint32_t
-hakios_munch_camera_focus_position(__unused uint32_t *minimum, __unused uint32_t *maximum)
+hakios_munch_camera_focus_position(uint32_t *minimum, uint32_t *maximum)
 {
-	return HAKIOS_CAMERA_NO_FOCUS;
+	if (live_focus != HAKIOS_CAMERA_NO_FOCUS) {
+		*minimum = AK7314_MIN;
+		*maximum = AK7314_MAX;
+	}
+	return live_focus;
 }
 
 void
 hakios_munch_camera_stream_stop(void)
 {
+	ak7314_down();
 	wide_stream_stop(&live_power.bus);
 	if (live_powered) {
 		sensor_power_down(live_sensor, &live_power);
@@ -1989,6 +2087,9 @@ hakios_munch_camera_stream_start(vm_offset_t buffer, uint64_t size, uint32_t str
 	if (!live_powered || !probe_id(&live_power.bus, 0x10, id_reg, id_want, model) ||
 	    !sensor_stream_start(&live_power.bus, front, stride, height, FRAME_ADDRESSES)) {
 		goto fail;
+	}
+	if (!front) {
+		ak7314_up();
 	}
 	say("psyche-cam: %s live stream started\n", model);
 	return true;
@@ -2035,12 +2136,13 @@ hakios_munch_camera_stream_exposure(uint32_t lines, uint32_t gain, uint32_t fram
 {
 	struct bus *bus = &live_power.bus;
 
-	if (!wide_streaming || !wide_write_table(bus, wide_tables, wide_tables_end, "holdon")) {
+	if (!wide_streaming) {
 		return false;
 	}
 	bool ok;
 	if (live_sensor == &wide_probe) {
 		/* IMX766 (verified from com.qti.sensor.psyche_semco_imx766_wide.so):
+		 *   real Sony group parameter hold is 0x0104 (1 on, 0 off);
 		 *   lineCount is even-aligned (min 8);
 		 *   analog gain register = 16384 - 16384 / G (clamped <= 0x3f00); media layer uses linear Q8 (256 = 1x). */
 		uint32_t safe_lines = MAX(8u, lines & ~1u);
@@ -2048,21 +2150,37 @@ hakios_munch_camera_stream_exposure(uint32_t lines, uint32_t gain, uint32_t fram
 		if (code > 0x3f00u) {
 			code = 0x3f00u;
 		}
-		ok = wide_write(bus, 0x0340, (frame_lines >> 8) & 0xff) && wide_write(bus, 0x0341, frame_lines & 0xff) &&
+		ok = wide_write(bus, 0x0104, 1) &&
+		    wide_write(bus, 0x0340, (frame_lines >> 8) & 0xff) && wide_write(bus, 0x0341, frame_lines & 0xff) &&
 		    wide_write(bus, 0x3128, 0) &&
 		    wide_write(bus, 0x0202, (safe_lines >> 8) & 0xff) && wide_write(bus, 0x0203, safe_lines & 0xff) &&
-		    wide_write(bus, 0x0204, (code >> 8) & 0xff) && wide_write(bus, 0x0205, code & 0xff);
+		    wide_write(bus, 0x0204, (code >> 8) & 0xff) && wide_write(bus, 0x0205, code & 0xff) &&
+		    wide_write(bus, 0x0104, 0);
 	} else {
 		/* OV32B40 (verified from com.qti.sensor.psyche_ofilm_ov32b40_front.so):
-		 *   direct linear Q8 gain [0x100..0xff0] at 0x3508/0x3509, raw line count at 0x3500..0x3502, VTS at 0x3840/0x380e/0x380f. */
+		 *   direct linear Q8 gain [0x100..0xff0] quantized to valid OV32B40 hardware gain steps
+		 *   (>=8x: 1/16, >=4x: 1/32, >=2x: 1/64, <2x: 1/128) at 0x3508/0x3509;
+		 *   raw line count at 0x3500..0x3502; VTS at 0x3840/0x380e/0x380f;
+		 *   group 0 frame-sync hold (0x3208 = 0x00 / 0x10 / 0xa0). */
 		uint32_t g = MAX(0x100u, MIN(0xff0u, gain));
-		ok = wide_write(bus, 0x3840, (frame_lines >> 16) & 0xff) &&
+		if (g >= 0x800u) {
+			g &= ~0x0fu;
+		} else if (g >= 0x400u) {
+			g &= ~0x07u;
+		} else if (g >= 0x200u) {
+			g &= ~0x03u;
+		} else {
+			g &= ~0x01u;
+		}
+		ok = wide_write(bus, 0x3208, 0x00) &&
+		    wide_write(bus, 0x3840, (frame_lines >> 16) & 0xff) &&
 		    wide_write(bus, 0x380e, (frame_lines >> 8) & 0xff) && wide_write(bus, 0x380f, frame_lines & 0xff) &&
 		    wide_write(bus, 0x3500, (lines >> 16) & 0xff) && wide_write(bus, 0x3501, (lines >> 8) & 0xff) &&
 		    wide_write(bus, 0x3502, lines & 0xff) &&
-		    wide_write(bus, 0x3508, (g >> 8) & 0xff) && wide_write(bus, 0x3509, g & 0xff);
+		    wide_write(bus, 0x3508, (g >> 8) & 0xff) && wide_write(bus, 0x3509, g & 0xff) &&
+		    wide_write(bus, 0x3208, 0x10) && wide_write(bus, 0x3208, 0xa0);
 	}
-	return wide_write_table(bus, wide_tables, wide_tables_end, "holdoff") && ok;
+	return ok;
 }
 
 static bool titan_base_up;

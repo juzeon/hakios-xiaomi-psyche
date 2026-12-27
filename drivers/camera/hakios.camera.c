@@ -3707,7 +3707,8 @@ darwin_session(void)
 				darwin_next.lines = lines;
 				darwin_next.gain = gain;
 				darwin_next.frame_lines = frame_lines;
-				darwin_next.from = darwin_frames_done + 2;
+				/* OV32B40 delayed group-hold needs an extra frame before AE measures the new brightness. */
+				darwin_next.from = darwin_frames_done + (munch_live && hw == &sensor_munch_front ? 4 : 2);
 			}
 		}
 		if (munch_live && done && darwin_frames_done % 30 == 0) {
