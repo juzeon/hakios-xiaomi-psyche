@@ -254,6 +254,16 @@ static const struct sensor_hw sensor_munch_macro = {
 	.name = "macro (GC02M1)", .tab = "camera-gc02m1.tab", .bus_name = "(the POCO F4's: not done here)", .regs = REGS_SMIA,
 	.bayer = 0, .pattern_bayer = 0, .chip = "GC02M1", .gain_unity = 16, .gain_max = 0xf8,
 };
+#ifdef HAKIOS_PSYCHE_CAMERA
+static const struct sensor_hw sensor_munch_wide = {
+	.name = "wide (IMX766)", .tab = "camera-psyche-imx766.tab", .bus_name = "CCI 0 master 0",
+	.regs = REGS_SMIA, .bayer = 3, .chip = "IMX766", .gain_unity = 0x100, .gain_max = 0x1000,
+};
+static const struct sensor_hw sensor_munch_front = {
+	.name = "front (OV32B40)", .tab = "camera-psyche-ov32b40.tab", .bus_name = "CCI 1 master 1",
+	.regs = REGS_OV16, .bayer = 3, .chip = "OV32B40", .gain_unity = 0x100, .gain_max = 0xf80,
+};
+#else
 static const struct sensor_hw sensor_munch_wide = {
 	.name = "wide (IMX582)", .tab = "camera-imx582.tab", .bus_name = "CCI 0 master 0",
 	.regs = REGS_SMIA, .bayer = 0, .chip = "IMX582", .gain_unity = 0x100, .gain_max = 0x800,
@@ -262,6 +272,7 @@ static const struct sensor_hw sensor_munch_front = {
 	.name = "front (IMX596)", .tab = "camera-munch-imx596.tab", .bus_name = "CCI 1 master 1",
 	.regs = REGS_SMIA, .bayer = 0, .chip = "IMX596", .gain_unity = 0x100, .gain_max = 0x800,
 };
+#endif
 extern bool hakios_munch_camera_stream_start(vm_offset_t, uint64_t, uint32_t, uint32_t, unsigned) __attribute__((weak));
 extern void hakios_munch_camera_stream_stop(void) __attribute__((weak));
 extern void hakios_munch_camera_stream_status(bool *, bool *) __attribute__((weak));

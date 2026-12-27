@@ -1,0 +1,5 @@
+# devices/psyche/drivers/camera/conf: the Xiaomi 12X's cameras (docs/porting/drivers.md).
+
+driver PSYCHE_CAMERA
+	file    bsd/dev/hakios.psyche_camera.c
+	help    the Xiaomi 12X's cameras: PM8008 + GPIO-switched LDOs, IMX766 C-PHY wide and OV32B40 D-PHY front (munch_cam=1..6 and live Darwin stream)

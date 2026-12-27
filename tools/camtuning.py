@@ -39,7 +39,24 @@ import sys
 GRID = 17 * 13
 
 
+def is_v2(data):
+    """CamX SM8250 tuning files ("Parameter Parser V2.0.0"): 64-bit symbol entries and 8-byte aligned header fields."""
+    return b'Parameter Parser V2.0.0' in data[:0x60]
+
+
 def symbols(data):
+    if is_v2(data):
+        count = struct.unpack_from('<I', data, 0x9c)[0]
+        entries = [struct.unpack_from('<3Q', data, 0xa0 + 24 * i) for i in range(count)]
+        table, pool = entries[0][1], entries[1][1]
+        syms, at = {}, table
+        while at + 0x48 <= pool:
+            sid = struct.unpack_from('<Q', data, at)[0]
+            name = data[at + 8:at + 0x28].split(b'\0')[0].decode('latin1')
+            _, _, ref, size = struct.unpack_from('<4q', data, at + 0x28)
+            syms[sid] = (name, data[pool + ref:pool + ref + size])
+            at += 0x48
+        return syms
     count = struct.unpack_from('<I', data, 0xa4)[0]
     entries = [struct.unpack_from('<3I', data, 0xa8 + 12 * i) for i in range(count)]
     table, pool = entries[0][1], entries[1][1]
@@ -53,8 +70,52 @@ def symbols(data):
     return syms
 
 
-def module(syms, name, floats):
+def module(syms, name, floats, v2=False):
     """[(lux from, lux to, [(cct from, cct to, values)])] of the module's first tree, without the flash"""
+    if v2:
+        # In V2.0.0 tuning files, multiple mod_<name>_led_idx_data blocks can exist (e.g. identity bypass + real scene).
+        # Pick the first non-flash (led==0) tree with >1 CCT range or non-identity matrix, falling back to the first one.
+        candidates = []
+        for sid, (n, led) in syms.items():
+            if n != 'mod_%s_led_idx_data' % name or len(led) < 24:
+                continue
+            for led_idx, regions, aec_sid in struct.iter_unpack('<3Q', led):
+                if led_idx != 0 or aec_sid not in syms or regions == 0:
+                    continue
+                aec = syms[aec_sid][1]
+                if len(aec) < 48 * regions:
+                    continue
+                out = []
+                total_ccts = 0
+                non_ident = False
+                for i in range(regions):
+                    lux_from, lux_to, _, _, n_cct, cct_sid = struct.unpack_from('<f4xf4xf4xf4x2Q', aec, 48 * i)
+                    if cct_sid not in syms or n_cct == 0:
+                        continue
+                    cct = syms[cct_sid][1]
+                    size = len(cct) // n_cct
+                    ranges = []
+                    for j in range(n_cct):
+                        c_from, c_to = struct.unpack_from('<f4xf4x', cct, size * j)
+                        if floats == 4 * GRID and size >= 16 + 4 * (((GRID * 4) + 7) & ~7):
+                            # V2.0.0 aligns each 221-float (884-byte) channel grid to 8 bytes (888 bytes)
+                            c_stride = ((GRID * 4) + 7) & ~7
+                            vals = ()
+                            for c in range(4):
+                                vals += struct.unpack_from('<%df' % GRID, cct, size * j + 16 + c * c_stride)
+                        else:
+                            vals = struct.unpack_from('<%df' % floats, cct, size * j + 16)
+                        if floats == 9 and any(abs(vals[k] - (1.0 if k in (0, 4, 8) else 0.0)) > 0.02 for k in range(9)):
+                            non_ident = True
+                        ranges.append((c_from, c_to, vals))
+                    total_ccts += len(ranges)
+                    out.append((lux_from, lux_to, ranges))
+                if out:
+                    candidates.append((non_ident or floats != 9, total_ccts, out))
+        if not candidates:
+            raise ValueError('no mod_%s_led_idx_data found' % name)
+        candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        return candidates[0][2]
     led = next(v for n, v in syms.values() if n == 'mod_%s_led_idx_data' % name)
     _, regions, sid = next(e for e in struct.iter_unpack('<3I', led) if e[0] == 0)
     out = []
@@ -74,12 +135,15 @@ def module(syms, name, floats):
 REFERENCE_CCTS = (10000, 7500, 6500, 5000, 4150, 4000, 3800, 2850, 2300, 1900)
 
 
-def references(syms):
+def references(syms, v2=False):
     """[(R/G, B/G, CCT)] of the AWB's reference lights, or [] where they are not the ten known"""
     v = next((v for n, v in syms.values() if n == 'refPtV1'), None)
     if v is None:
         return []
-    f = struct.unpack('<%df' % (len(v) // 4), v)
+    if v2:
+        f = [struct.unpack_from('<f', v, i)[0] for i in range(0, len(v), 8)]
+    else:
+        f = struct.unpack('<%df' % (len(v) // 4), v)
     points = [(f[i], f[i + 1]) for i in range(6, len(f) - 1, 2) if f[i] > 0 and f[i + 1] > 0]
     if len(points) != len(REFERENCE_CCTS):
         return []
@@ -90,12 +154,13 @@ def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     data = open(sys.argv[1], 'rb').read()
-    if not data.startswith(b'QTI Chromatix Header') or b'Parameter Parser V3.0.1' not in data[:0x60]:
+    v2 = is_v2(data)
+    if not data.startswith(b'QTI Chromatix Header') or (b'Parameter Parser V3.0.1' not in data[:0x60] and not v2):
         sys.exit('camtuning.py: not a tuning file of the kind known here')
     syms = symbols(data)
-    ccm = module(syms, 'cc13', 9)
-    lsc = module(syms, 'lsc34', 4 * GRID)
-    refs = references(syms)
+    ccm = module(syms, 'cc13', 9, v2=v2)
+    lsc = module(syms, 'lsc34', 4 * GRID, v2=v2)
+    refs = references(syms, v2=v2)
 
     for what, tree in (('colour matrix', ccm), ('lens shading', lsc)):
         for lux_from, lux_to, ranges in tree:

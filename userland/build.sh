@@ -536,21 +536,23 @@ fi
 # repository): camera-<sensor>.tab
 # Munch wide and front use their own table names. The other sensors keep their existing names.
 # The current Munch stream code uses the Sunny wide and front modules when both makers are present.
-for module in ../fw-camera/com.qti.sensormodule.hakios_*.bin ../fw-camera/com.qti.sensormodule.munch_*.bin; do
+for module in ../fw-camera/com.qti.sensormodule.hakios_*.bin ../fw-camera/com.qti.sensormodule.munch_*.bin ../fw-camera/com.qti.sensormodule.psyche_*.bin; do
 	[ -f "$module" ] || continue
 	sensor=$(basename "$module" .bin | sed 's/^com\.qti\.sensormodule\.[a-z]*_[a-z]*_\([a-z0-9]*\)_.*/\1/')
 	mkdir -p root/fw
 	case "${module##*/}" in
 		com.qti.sensormodule.munch_sunny_ov64b40_wide.bin|com.qti.sensormodule.munch_sunny_imx596_front.bin)
 			../tools/camsensor.py "$module" "root/fw/camera-munch-$sensor.tab" >/dev/null ;;
+		com.qti.sensormodule.psyche_*.bin)
+			../tools/camsensor.py "$module" "root/fw/camera-psyche-$sensor.tab" >/dev/null ;;
 	esac
 	../tools/camsensor.py "$module" "root/fw/camera-$sensor.tab" >/dev/null
 done
 # ... and their colour tuning (libhakios.media's processor, src/camera_isp.c), made by tools/camtuning.py out of the
 # cameras' tuning files beside them, com.qti.tuned.hakios_<maker>_<sensor>_<camera>.bin: camera-<sensor>.isp
-for tuned in ../fw-camera/com.qti.tuned.hakios_*.bin; do
+for tuned in ../fw-camera/com.qti.tuned.hakios_*.bin ../fw-camera/com.qti.tuned.psyche_*.bin; do
 	[ -f "$tuned" ] || continue
-	sensor=$(basename "$tuned" .bin | sed 's/^com\.qti\.tuned\.hakios_[a-z]*_\([a-z0-9]*\)_.*/\1/')
+	sensor=$(basename "$tuned" .bin | sed 's/^com\.qti\.tuned\.[a-z]*_[a-z]*_\([a-z0-9]*\)_.*/\1/')
 	mkdir -p root/fw
 	../tools/camtuning.py "$tuned" "root/fw/camera-$sensor.isp" >/dev/null
 done
