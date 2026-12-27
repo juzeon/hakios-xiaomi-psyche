@@ -489,11 +489,17 @@ struct probe_pin {
 static void
 probe_pin_drive(struct probe_pin *pin, unsigned number, bool high)
 {
+	uint32_t cfg = CFG_OUTPUT;
+
 	pin->pin = number;
 	pin->cfg = rd(GPIO_CFG(number));
 	pin->io = rd(GPIO_IO(number));
+	/* SM8250 eGPIO pins (GPIO 153/154, front VANA/VDIG): BIT(11)=egpio_present, BIT(12)=egpio_enable routes pin to TLMM. */
+	if (pin->cfg & (1u << 11)) {
+		cfg |= (1u << 12);
+	}
 	wr(GPIO_IO(number), high ? 2 : 0);
-	wr(GPIO_CFG(number), CFG_OUTPUT);
+	wr(GPIO_CFG(number), cfg);
 }
 
 static void
